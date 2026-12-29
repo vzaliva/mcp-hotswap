@@ -18,7 +18,7 @@ client ──stdin/stdout── mcp-hotswap ──pipes── real server (own s
 | `cold` | none | discovery, `ping`, `logging/setLevel` answered locally; anything else is queued and starts the server |
 | `starting` | spawned, handshake being replayed | discovery still from the cache; everything else queued |
 | `running` | up | relayed; `ping` and cached discovery still answered locally |
-| `stopping` | idle stop in progress | queued; the server is started again once the stop finishes |
+| `stopping` | idle stop or `--watch` restart in progress | queued; the server is started again once the stop finishes |
 | `closing` | being shut down | ignored; nothing restarts |
 
 Frames are parsed only to read `id`, `method` and a few params. The original
@@ -167,9 +167,10 @@ client that polls them neither starts the server nor keeps it alive.
 
 `--pin TOOL[,TOOL...]` (repeatable) names tools that create state the
 server must keep. Once a `tools/call` for one of them is forwarded (alone
-or inside a batch), idle stop is off for that server process. The pin ends only when the process
-ends for another reason (crash or session end), because the state is then
-gone anyway. For scholar-mcp, pinning `ingest_paper_fulltext` covers the
+or inside a batch), idle stop is off for that server process. The pin ends
+only when the process ends for another reason (crash, session end or a
+`--watch` restart at a `--reset` tool), because the state is then gone
+anyway. For scholar-mcp, pinning `ingest_paper_fulltext` covers the
 ingestion jobs, which keep running after the call has answered, so the
 in-flight rule alone does not protect them.
 
@@ -179,6 +180,59 @@ client never sees a disconnect. State the server held in memory is lost.
 mcp-doze leaves idle stop out for that reason; here it is opt-in per server
 and off by default. A long-lived request (such as `subscriptions/listen`)
 keeps the server up.
+
+## Restart when a file changes
+
+`--watch FILE` (repeatable) is for servers that read a file once per process.
+Just before each spawn the wrapper records the real path, inode, mtime (ns)
+and size of every watched file, or that there is none. It compares them when
+a `tools/call` arrives while the server runs, and at no other time: there is
+no polling and no inotify, so an idle wrapper costs nothing. The file is
+never read, because it may be gigabytes. Recording before the spawn errs on
+the safe side: a change the server may or may not have seen costs one restart
+too many, never one too few. A relative path is resolved at every look, from
+the working directory the wrapper shares with the server.
+
+If something changed, the call is held in the queue, the server gets the
+normal stop sequence, and the queue starts the next one, exactly as after an
+idle stop. Only a call decides, and only while the server is `running`.
+Calls queued during a start are flushed without a look at the files, so each
+restart serves at least one call even if a file never rests. The next call
+looks again.
+
+**State.** A server that is not pinned restarts at any `tools/call`. A pinned
+one restarts only at a call of a `--reset` tool; any other call is relayed as
+usual, and the debug log gets one `restart-postponed why=pinned` line per
+change. `--pin` alone cannot express this: `open` of rocq-mcp-evolve and
+`add_bibtex_entry` of mcp-dblp both create state worth keeping, but the first
+replaces what was there and the second adds to it. A batch restarts a pinned
+server only if every tool it calls is a `--reset` tool, since the server may
+run its parts in any order.
+
+`--reset` is a promise about the tool that the wrapper cannot check. It also
+covers calls that fail: rocq-mcp-evolve keeps the old proof session when
+`open` fails, but if a watched file changed, the old server is stopped before
+anyone can know that the call will fail.
+
+**Requests in flight.** Sub-agents can share one wrapper, so other calls may
+be running when a restart falls due. The triggering call and every request
+after it are held until nothing is in flight (a cache refresh counts too).
+Meanwhile the client's answers, cancellations and other notifications still
+reach the old server, which may need them to finish. If the held `--reset`
+call is cancelled during the wait, a pinned server is kept, with its state,
+unless the next request in the queue is such a call too.
+
+The wait is limited to 30 s, because a request may never finish, or may need
+one of the held requests to finish. The held requests then go to the old
+server in their order, and the log says `restart-postponed why=in-flight`.
+For the rest of that server's life no call waits again; the restart comes at
+the first call that finds nothing in flight. Relaying at once instead of
+waiting would be simpler, but an `open` that happens to overlap with a
+sub-agent's call would then fail on the old paths, which is the error this
+option exists to prevent.
+
+The watched files are not part of the cache identity. If the new server
+offers something else, the refresh after its start corrects the cache.
 
 ## Stopping the server
 
@@ -216,7 +270,10 @@ name or resource, wrapper state), a `reply` line when the server answers
 (latency from the client's request, including any server start, and
 `ok`, `tool-error` or `error:<code>`), `error-reply` for requests the wrapper
 answered with an error, and `server-request`, `server-notification`,
-`client-answer` and `notification` lines for the other directions. Add `--trace` to record every frame in both directions. A `spawn` line whose
+`client-answer` and `notification` lines for the other directions. With
+`--watch`, each spawn is followed by a `watch` line per file, with its real
+path or `missing` (look here if a restart you expected does not come), and a
+change gives `watch-changed` or `restart-postponed` with the reason. Add `--trace` to record every frame in both directions. A `spawn` line whose
 trigger is a discovery method in a session that already has a cache means
 the client sent something at connect time that the cache does not cover.
 
@@ -237,6 +294,9 @@ the client sent something at connect time that the cache does not cover.
   queue is released first, and the refresh corrects the cache in the
   background.
 - **`--pin`** for servers where only some tools create state.
+- **`--watch` and `--reset`** for servers that read a file only once. The
+  trigger is a tool call, not the file system, so nothing runs while the
+  client is idle and the client never sees a server disappear.
 - **Collector lock on cache misses**: concurrent first sessions (or
   sub-agents) start one server, not one each.
 - **Batches** are relayed to a started server and never crash the wrapper.
@@ -249,6 +309,12 @@ the client sent something at connect time that the cache does not cover.
 - A long-lived request keeps an idle server up, and a modern client's
   `subscriptions/listen` is not answered from the cache. Neither current
   client sends one to these servers.
+- The same request keeps a `--watch` restart from happening, since it is
+  always in flight.
+- A `--reset` call that fails after a watched file changed still costs the
+  old state (see above).
+- `--watch` misses a change that keeps the real path, inode, mtime and size,
+  such as an in-place rewrite of equal length with the old mtime restored.
 - Modern sessions get no `list_changed` from a refresh (see above).
 - A server that answers the `server/discover` probe with an error outside
   the cached codes, or not at all, is started by every session that probes

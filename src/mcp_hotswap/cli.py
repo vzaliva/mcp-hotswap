@@ -20,6 +20,10 @@ def duration(text: str) -> float:
     return float(m.group(1)) * UNITS[m.group(2) or "s"]
 
 
+def tool_names(items: list[str]) -> frozenset:
+    return frozenset(t.strip() for item in items for t in item.split(",") if t.strip())
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mcp-hotswap",
@@ -36,7 +40,16 @@ def parser() -> argparse.ArgumentParser:
                         "that keep state between calls.")
     p.add_argument("--pin", action="append", default=[], metavar="TOOL[,TOOL...]",
                    help="once one of these tools is called, never idle-stop that "
-                        "server (it may hold state the tool created); repeatable")
+                        "server (it may hold state the tool created), nor restart "
+                        "it for --watch except at a --reset tool; repeatable")
+    p.add_argument("--watch", action="append", default=[], metavar="FILE",
+                   help="restart the server at the next tool call after FILE changed, "
+                        "appeared or vanished; for files the server reads only once. "
+                        "A relative FILE is taken from the working directory; repeatable")
+    p.add_argument("--reset", action="append", default=[], metavar="TOOL[,TOOL...]",
+                   help="with --watch and --pin: these tools drop the state the server "
+                        "holds without using it, so a pinned server may be restarted "
+                        "when one is called; repeatable")
     p.add_argument("--key-env", action="append", default=[], metavar="NAME",
                    help="include this env var in the cache identity (repeatable); "
                         "name the variables that change what the server offers, "
@@ -102,6 +115,8 @@ def main(argv: list[str] | None = None) -> None:
         start_timeout=args.start_timeout,
         eof_grace=args.stop_grace,
         term_grace=args.kill_grace,
-        pin=frozenset(t.strip() for item in args.pin for t in item.split(",") if t.strip()),
+        pin=tool_names(args.pin),
+        watch=tuple(args.watch),
+        reset=tool_names(args.reset),
     )
     sys.exit(run(opts, store, log))

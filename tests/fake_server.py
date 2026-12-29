@@ -123,6 +123,10 @@ def call_tool(id_, params, modern):
             state["list_broken"] = True
         send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
         text = "added"
+    elif name == "hang_up":  # close stdout but keep running
+        time.sleep(float(args.get("seconds", 0)))
+        os.close(1)
+        return
     elif name == "crash":
         log("exit", why="crash")
         os._exit(3)

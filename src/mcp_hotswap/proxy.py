@@ -2,9 +2,9 @@
 
 States: ``cold`` (no server; discovery answered from the cache),
 ``starting`` (server spawned, handshake being replayed, client requests
-queued), ``running`` (raw frames relayed both ways), ``stopping`` (idle
-stop in progress; requests queue up and restart the server afterwards) and
-``closing`` (the client went away; nothing restarts).
+queued), ``running`` (raw frames relayed both ways), ``stopping`` (idle stop
+or ``--watch`` restart in progress; requests queue up and restart the server
+afterwards) and ``closing`` (the client went away; nothing restarts).
 
 Frames are parsed only to read ``id`` and ``method``; the original bytes
 are what gets forwarded, so unknown fields survive.
@@ -31,6 +31,7 @@ QUEUE_LIMIT = 64 * 1024 * 1024
 SIGNAL_EOF_GRACE = 0.25
 COLLECT_WAIT = 15.0  # how long a first session waits for another to build the cache
 COLLECT_HOLD = 30.0  # longest a collector keeps others waiting
+WATCH_WAIT = 30.0  # longest a call waits for others to finish before a --watch restart
 
 LIST_ITEMS = {
     "tools/list": "tools",
@@ -60,6 +61,8 @@ class Options:
     term_grace: float = 3.0
     refresh_timeout: float = 30.0
     pin: frozenset = frozenset()
+    watch: tuple[str, ...] = ()
+    reset: frozenset = frozenset()
 
 
 @dataclass
@@ -86,6 +89,35 @@ class Pages:
 def idkey(value) -> str:
     # 1 and "1" are different JSON-RPC ids.
     return json.dumps(value)
+
+
+def file_state(path: str) -> tuple | None:
+    """What identifies a watched file's content; ``None`` if there is no file.
+
+    Never reads the file, which may be large. A relative path is resolved at
+    every look, from the working directory the server process shares.
+    """
+    try:
+        st = os.stat(path)
+        return os.path.realpath(path), st.st_ino, st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
+
+def tool_name(msg: dict) -> str | None:
+    params = msg.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def requests_in(msg) -> list[dict]:
+    """The requests in a frame: one, or those of a batch."""
+    items = msg if isinstance(msg, list) else [msg]
+    return [m for m in items if isinstance(m, dict) and "method" in m and "id" in m]
+
+
+def tools_called(msg) -> list[str | None]:
+    return [tool_name(m) for m in requests_in(msg) if m["method"] == "tools/call"]
 
 
 def error_frame(id_, code: int, message: str, data=None) -> bytes:
@@ -122,6 +154,13 @@ class Proxy:
         self.refresh_tasks: set[asyncio.Task] = set()
         self.expired: set[str] = set()  # internal ids that timed out; late replies are dropped
         self.pinned = False  # a --pin tool was called: no idle stop for this server
+        self.watched: dict[str, tuple | None] = {}  # --watch files as they were at the spawn
+        # A --watch restart is due: new requests queue up for the next server
+        # while this one finishes what it has.
+        self.holding = False
+        self.hold_expired = False  # that wait once ran out: do not wait for this server again
+        self.postponed: tuple | None = None  # the postponed restart already in the log
+        self.restart_task: asyncio.Task | None = None
         # Internal ids carry a per-process random part, so a client cannot
         # pick one by accident; replies are routed by exact id, not prefix.
         self.internal_base = f"{INTERNAL_PREFIX}{secrets.token_hex(4)}:"
@@ -235,11 +274,10 @@ class Proxy:
             return
         self._log_request(msg, method)
         self._note_meta(msg)
-        if self.state == "running" and not await self._answer_locally(msg, method):
-            await self._forward_request(raw, msg)
-            return
         if self.state != "running":
             await self._request_while_down(raw, msg, method)
+        elif not await self._answer_locally(msg, method):
+            await self._forward_or_queue(raw, msg, trigger=method)
 
     async def _answer_locally(self, msg: dict, method: str) -> bool:
         """While the server runs, still answer ping and cached discovery.
@@ -415,13 +453,8 @@ class Proxy:
             self.collect_fd = None
 
     async def _forward_or_queue(self, raw: bytes, msg, trigger: str) -> None:
-        if self.state == "running":
-            if isinstance(msg, dict):
-                await self._forward_request(raw, msg)
-            else:
-                self._track_batch(msg)
-                self._touch()
-                await self._to_child(raw)
+        if self.state == "running" and not self._held(msg):
+            await self._forward(raw, msg)
             return
         if self.queue_bytes + len(raw) > QUEUE_LIMIT:
             if isinstance(msg, dict) and "id" in msg:
@@ -434,6 +467,14 @@ class Proxy:
     def _enqueue(self, raw: bytes, msg) -> None:
         self.queue.append((raw, msg))
         self.queue_bytes += len(raw)
+
+    async def _forward(self, raw: bytes, msg) -> None:
+        if isinstance(msg, dict):
+            await self._forward_request(raw, msg)
+        else:
+            self._track_batch(msg)
+            self._touch()
+            await self._to_child(raw)
 
     async def _forward_request(self, raw: bytes, msg: dict) -> None:
         method = msg.get("method")
@@ -473,11 +514,88 @@ class Proxy:
     def _check_pin(self, msg: dict) -> None:
         if not self.opts.pin or self.pinned:
             return
-        params = msg.get("params")
-        name = params.get("name") if isinstance(params, dict) else None
+        name = tool_name(msg)
         if name in self.opts.pin:
             self.pinned = True
             self.log("pinned", tool=name)
+
+    # ----------------------------------------------------------------- watch
+
+    def _held(self, msg) -> bool:
+        """Whether a client message must wait for a new server (``--watch``).
+
+        Only for messages arriving while the server runs. The queue flushed
+        after a start does not come through here: a file that keeps changing
+        costs one restart per call, never a restart before any call is served.
+        """
+        if self.holding:
+            # Answers and notifications still go to the server being drained:
+            # it may need them to finish.
+            return bool(requests_in(msg))
+        tools = tools_called(msg)
+        if not tools or not self.watched:
+            return False
+        now = {path: file_state(path) for path in self.watched}
+        if now == self.watched:
+            return False
+        changed = json.dumps([path for path in now if now[path] != self.watched[path]])
+        if self.pinned and not self._resets(msg):
+            why = "pinned"
+        elif self.hold_expired and not self._quiet():
+            why = "in-flight"
+        else:
+            self.log("watch-changed", files=changed, tool=tools[0])
+            self.holding = True
+            self.restart_task = asyncio.ensure_future(self._restart(self.child))
+            return True
+        if self.postponed != (now, why):  # once per change, not once per call
+            self.postponed = (now, why)
+            self.log("restart-postponed", why=why, files=changed, tool=tools[0])
+        return False
+
+    def _resets(self, msg) -> bool:
+        """Whether a frame calls tools, and every one is a --reset tool."""
+        tools = tools_called(msg)
+        return bool(tools) and all(t in self.opts.reset for t in tools)
+
+    def _quiet(self) -> bool:
+        """Nothing would be cut off if the running server were stopped now."""
+        return self.start_task.done() and not (self._in_flight() or self.refresh_tasks)
+
+    async def _restart(self, child: Child) -> None:
+        """Stop a server whose watched files changed, once it is quiet.
+
+        The queued requests then start the new one. The wait is bounded: a
+        request that never finishes, or one that needs a held request to
+        finish, must not block the session. The held requests then go to the
+        old server after all.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WATCH_WAIT
+        while not self._quiet() and loop.time() < deadline and self._still_running(child):
+            await asyncio.sleep(0.02)
+        if not self._still_running(child):
+            return  # it crashed or the client left; the queue is dealt with there
+        if not self._quiet():
+            self.hold_expired = True
+            self.log("restart-postponed", why="in-flight")
+        elif self.pinned and not (self.queue and self._resets(self.queue[0][1])):
+            # The client cancelled the --reset call that would have dropped
+            # the state, and what comes next may want it.
+            self.log("restart-postponed", why="cancelled")
+        else:
+            await self._stop_child(child, "watch")
+            return
+        # Hold until the queue is empty, so later requests keep their place.
+        while self.queue and self._still_running(child):
+            raw, msg = self.queue.pop(0)
+            self.queue_bytes -= len(raw)
+            await self._forward(raw, msg)
+        if self.child is child:
+            self.holding = False
+
+    def _still_running(self, child: Child) -> bool:
+        return self.child is child and self.state == "running"
 
     # ------------------------------------------------------------- start/stop
 
@@ -487,6 +605,9 @@ class Proxy:
 
     async def _start_child(self, trigger: str) -> None:
         self.child_count += 1
+        # Taken before the spawn: a change the server may or may not have
+        # seen costs one restart too many, never one too few.
+        self.watched = {path: file_state(path) for path in self.opts.watch}
         try:
             child = await Child.spawn(self.opts.argv, self.child_count)
         except OSError as exc:
@@ -498,6 +619,8 @@ class Proxy:
             return
         self.child = child
         self.log("spawn", trigger=trigger, pid=child.pid, n=child.number)
+        for path, was in self.watched.items():
+            self.log("watch", file=json.dumps(path), real=json.dumps(was[0]) if was else "missing")
         asyncio.ensure_future(self._child_loop(child))
         replay = self.client_init is not None and self.init_answered
         if replay:
@@ -509,13 +632,7 @@ class Proxy:
         self._touch()
         queued, self.queue, self.queue_bytes = self.queue, [], 0
         for raw, msg in queued:
-            if isinstance(msg, dict) and "method" in msg:
-                await self._forward_request(raw, msg)
-            elif isinstance(msg, dict):
-                await self._client_response(raw, msg)
-            else:
-                self._track_batch(msg)
-                await self._to_child(raw)
+            await self._forward(raw, msg)
         self.log("ready", pid=child.pid, flushed=len(queued))
         if replay or (self.modern_meta is not None and self.client_init is None and self.served):
             self._start_refresh(child)
@@ -586,6 +703,8 @@ class Proxy:
         self.dirty.clear()
         self.expired.clear()
         self.pinned = False  # whatever it held is gone with it
+        self.holding = self.hold_expired = False
+        self.postponed = None
         self._end_collect()
         if self.state == "closing":
             return
@@ -903,8 +1022,11 @@ class Proxy:
     def _touch(self) -> None:
         self.last_activity = asyncio.get_running_loop().time()
 
+    def _in_flight(self) -> bool:
+        return bool(self.client_pending or self.server_pending or self.internal)
+
     def _busy(self) -> bool:
-        return bool(self.client_pending or self.server_pending or self.internal or self.queue)
+        return self._in_flight() or bool(self.queue)
 
     async def _idle_loop(self) -> None:
         loop = asyncio.get_running_loop()

@@ -71,22 +71,26 @@ class Env:
     def signals(self, pid=None):
         return [e["sig"] for e in self.events("signal") if pid is None or e["pid"] == pid]
 
-    def wrapper(self, *opts, server=None, extra_env=None):
-        return Wrapper(self, list(opts), server or [sys.executable, FAKE], extra_env or {})
+    def wrapper(self, *opts, server=None, extra_env=None, cwd=None, constants=None):
+        return Wrapper(self, list(opts), server or [sys.executable, FAKE], extra_env or {}, cwd, constants or {})
 
     def debug(self):
         return self.debug_log.read_text() if self.debug_log.exists() else ""
 
 
 class Wrapper:
-    def __init__(self, env: Env, opts, server, extra_env):
+    def __init__(self, env: Env, opts, server, extra_env, cwd, constants):
         self.env = env
         e = dict(os.environ)
         e.update(env.vars)
         e.update(extra_env)
-        cmd = [sys.executable, "-m", "mcp_hotswap", "--cache-dir", str(env.cache),
+        run = ["-m", "mcp_hotswap"]
+        if constants:  # shorten a wait that is not an option, e.g. WATCH_WAIT
+            run = ["-c", "import json, sys, mcp_hotswap.proxy as p; vars(p).update(json.loads(sys.argv.pop(1)));"
+                         "from mcp_hotswap.cli import main; main()", json.dumps(constants)]
+        cmd = [sys.executable, *run, "--cache-dir", str(env.cache),
                "--debug-log", str(env.debug_log), "--trace", *opts, "--", *server]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=e, cwd=cwd)
         self.inbox: queue.Queue = queue.Queue()
         self.seen: list = []
         self.next_id = 100
